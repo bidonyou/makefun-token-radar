@@ -1,9 +1,11 @@
-// Token Radar's dashboard, radar-2. It reads window.RADAR (written beside dashboard/ by main.ts)
+// Token Radar's dashboard, radar-3. It reads window.RADAR (written beside dashboard/ by main.ts)
 // and renders the ranked board, a filterable table, a per-protocol detail view with the model's own
-// factors and the protocol's farm plan, and the live-token set kept apart. No network: every byte it
-// shows is in data.js. The page recomputes each row's implied value from the factors data.js carries
-// and checks the number board.json carries, so the page's code and the board's data are visibly the
-// same arithmetic.
+// factors and the protocol's farm plan, and the live-token set kept apart. Radar-3 adds three
+// reader tools on top of that board: a confidence column (each row's 0-100 evidence score, sortable),
+// a compare tray that holds up to three protocols side by side, and a CSV export of the rows the
+// board is showing now. No network: every byte it shows is in data.js. The page recomputes each
+// row's implied value from the factors data.js carries and checks the number board.json carries,
+// so the page's code and the board's data are visibly the same arithmetic.
 (function () {
   'use strict';
 
@@ -11,7 +13,8 @@
   if (!DATA) return;
   var WATCH = new Set(DATA.watchlist || []);
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', chain: 'all', preOnly: true, tab: 'pre-token', sort: 'implied', dir: -1, selected: null };
+  var compareEl = document.getElementById('compare');
+  var state = { q: '', category: 'all', chain: 'all', preOnly: true, tab: 'pre-token', sort: 'implied', dir: -1, selected: null, compare: [] };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -29,6 +32,67 @@
     if (days === null || days === undefined) return 'unknown';
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
+  }
+  // Confidence in words: 75 and up means the snapshot recorded nearly everything the model
+  // asks for; under 50 means the row leans on defaults and missing fields, so read its
+  // implied value with that in mind.
+  function confidenceBand(n) {
+    if (n === null || n === undefined || !isFinite(n)) return 'low';
+    if (n >= 75) return 'high';
+    if (n >= 50) return 'medium';
+    return 'low';
+  }
+  function confidenceWords(n) {
+    var band = confidenceBand(n);
+    if (band === 'high') return 'strong evidence';
+    if (band === 'medium') return 'partial evidence';
+    return 'thin evidence';
+  }
+  function confidenceBadge(n) {
+    return el('span', { class: 'conf-badge conf-' + confidenceBand(n), title: confidenceWords(n) + ' (' + n + '/100)', text: String(n) });
+  }
+  // One CSV cell: quote it when it carries a comma, a quote or a newline, and double its quotes.
+  function csvCell(v) {
+    var s = v === null || v === undefined ? '' : String(v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  // Download the rows the board is showing now as board.csv: the filtered, sorted board with
+  // confidence, readiness and farm-step counts beside the figures the table already shows.
+  function exportCsv() {
+    var list = sortedRows(rows());
+    var header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'implied_value_usd', 'confidence', 'launch_readiness', 'category_momentum_pct', 'farm_steps'];
+    var lines = [header.join(',')];
+    list.forEach(function (r) {
+      lines.push([
+        r.rank, r.slug, r.name, r.category || '', (r.chains || []).join(';'), r.tvl_usd,
+        r.change_7d === null ? '' : r.change_7d, r.age_days === null ? '' : r.age_days,
+        r.implied_value_usd, r.confidence, r.launch_readiness || '',
+        r.category_momentum_pct === null || r.category_momentum_pct === undefined ? '' : r.category_momentum_pct,
+        (r.farm_steps || []).length
+      ].map(csvCell).join(','));
+    });
+    var blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'board.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+  // The compare tray holds at most three protocols; a fourth pick is refused with a note in
+  // the tray itself, and picking a protocol already there removes it again.
+  function toggleCompare(slug) {
+    var at = state.compare.indexOf(slug);
+    if (at >= 0) state.compare.splice(at, 1);
+    else if (state.compare.length < 3) state.compare.push(slug);
+    render();
+  }
+  function compareRows() {
+    return state.compare.map(function (slug) {
+      return DATA.rows.filter(function (r) { return r.slug === slug; })[0];
+    }).filter(function (r) { return !!r; });
   }
   // The model in one function: peer multiple x TVL x sublinear TVL factor x dampened growth
   // x saturating maturity x chain breadth, recomputed from the row's own factors.
@@ -116,6 +180,7 @@
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
+      else if (key === 'confidence') { av = a.confidence === null || a.confidence === undefined ? -1 : a.confidence; bv = b.confidence === null || b.confidence === undefined ? -1 : b.confidence; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -195,7 +260,13 @@
   function rowCells(r, max) {
     var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
     var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
+    var inCompare = state.compare.indexOf(r.slug) >= 0;
+    // The compare box stops the row's own click: ticking it must not open the detail view.
+    var box = el('input', { type: 'checkbox', class: 'compare-check', 'aria-label': 'Compare ' + r.name, checked: inCompare ? 'checked' : null, disabled: !inCompare && state.compare.length >= 3 ? 'disabled' : null });
+    box.addEventListener('click', function (e) { e.stopPropagation(); });
+    box.addEventListener('change', function () { toggleCompare(r.slug); });
     return [
+      el('td', { class: 'compare-cell' }, box),
       el('td', { class: 'num', text: String(r.rank) }),
       el('td', null, el('div', { class: 'name' },
         el('b', { text: r.name }),
@@ -209,6 +280,7 @@
         el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
         el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
       )),
+      el('td', { class: 'num' }, confidenceBadge(r.confidence)),
       el('td', null, el('span', { class: 'status', text: 'no token' }))
     ];
   }
@@ -238,12 +310,14 @@
         el('table', null,
           el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
+            el('th', { scope: 'col', text: 'Compare' }),
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
             sortHeader('implied', 'Implied value'),
+            sortHeader('confidence', 'Confidence'),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -293,8 +367,46 @@
         el('tr', null, el('td', { text: 'maturity' }), el('td', { text: 'Age since first listed: the longer a protocol has run with no token on record, the more pent-up value, saturating after about a year and a half. Unknown age uses ' + m.unknown_age_days + ' days.' })),
         el('tr', null, el('td', { text: 'chain breadth' }), el('td', { text: 'Each extra chain adds ' + (m.chain_step * 100) + '%, capped at ' + m.chain_max_extra + ' extra chains.' }))
       )),
+      el('p', { class: 'sub', text: 'Radar-3 adds a second layer that never touches the formula above: each row carries a confidence score (0–100, from what the snapshot actually records for it), the implied value broken into its dollar drivers, a chain-concentration penalty, the median seven-day change of its category\u2019s token-bearing peers, and a launch-readiness tier from age, size and growth. Sort the board by Confidence to see which rows lean on the thinnest evidence.' }),
       el('p', { class: 'sub', text: 'A protocol records no token when its snapshot entry carries no market cap, no CoinGecko id and no symbol; that is a record, never proof it has none. The live-token protocols are set aside with their market caps shown.' })
     );
+  }
+
+  // The compare tray: up to three protocols side by side, each with the figures a reader
+  // actually compares — implied value, TVL, seven-day growth, age, confidence and how many
+  // farm steps its plan carries. It lives in the #compare section beside the board, so it
+  // survives the board's own re-renders.
+  function renderCompare() {
+    if (!compareEl) return;
+    compareEl.textContent = '';
+    var picked = compareRows();
+    if (picked.length === 0) return;
+    var cards = picked.map(function (r) {
+      return el('article', { class: 'compare-card' },
+        el('div', { class: 'compare-head' },
+          el('div', null,
+            el('span', { class: 'brand-name', text: 'Rank ' + r.rank + (WATCH.has(r.slug) ? ' — watchlist' : ' — early radar') }),
+            el('h3', null, el('a', { href: '#/protocol/' + r.slug, text: r.name }))
+          ),
+          el('button', { class: 'close', type: 'button', 'aria-label': 'Remove ' + r.name + ' from compare', text: 'Remove', onclick: function () { toggleCompare(r.slug); } })
+        ),
+        el('dl', { class: 'compare-facts' },
+          el('div', null, el('dt', { text: 'Implied value' }), el('dd', { class: 'num', text: fmtUsd(r.implied_value_usd) })),
+          el('div', null, el('dt', { text: 'TVL' }), el('dd', { class: 'num', text: fmtUsd(r.tvl_usd) })),
+          el('div', null, el('dt', { text: 'Seven-day growth' }), el('dd', { class: 'num ' + (r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) })),
+          el('div', null, el('dt', { text: 'Age with no token' }), el('dd', { class: 'num', text: fmtAge(r.age_days) })),
+          el('div', null, el('dt', { text: 'Confidence' }), el('dd', null, confidenceBadge(r.confidence), el('span', { class: 'sub', text: ' ' + confidenceWords(r.confidence) }))),
+          el('div', null, el('dt', { text: 'Launch readiness' }), el('dd', { class: 'num', text: r.launch_readiness || 'n/a' })),
+          el('div', null, el('dt', { text: 'Farm steps' }), el('dd', { class: 'num', text: String((r.farm_steps || []).length) + ' steps' }))
+        )
+      );
+    });
+    var head = el('div', { class: 'compare-title' },
+      el('h2', { text: 'Compare — ' + picked.length + ' of 3' }),
+      el('p', { class: 'sub', text: picked.length >= 3 ? 'The tray is full: remove one to add another.' : 'Tick the Compare box on up to three rows to put them side by side.' }),
+      el('button', { class: 'button', type: 'button', text: 'Clear compare', onclick: function () { state.compare = []; render(); } })
+    );
+    compareEl.appendChild(el('section', { class: 'panel compare-panel' }, head, el('div', { class: 'compare-grid' }, cards)));
   }
 
   function detailPanel(row) {
@@ -323,6 +435,25 @@
           el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
         ),
         el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(check) + (check === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      ),
+      el('section', { class: 'detail-section' },
+        el('h3', { text: 'Confidence and readiness' }),
+        el('div', { class: 'equation' },
+          el('div', null, el('span', { text: 'Confidence (0–100)' }), el('b', { class: 'num', text: String(row.confidence) + ' — ' + confidenceWords(row.confidence) })),
+          el('div', null, el('span', { text: 'Launch readiness' }), el('b', { class: 'num', text: row.launch_readiness || 'n/a' })),
+          el('div', null, el('span', { text: 'Category momentum (7d, token peers)' }), el('b', { class: 'num', text: fmtPct(row.category_momentum_pct) })),
+          el('div', null, el('span', { text: 'Chain-concentration penalty' }), el('b', { class: 'num', text: row.concentration_penalty === null || row.concentration_penalty === undefined ? 'n/a' : String(row.concentration_penalty) }))
+        ),
+        el('p', { class: 'sub', text: 'Confidence counts what the snapshot actually records: growth reported, age known, enough same-category peers to trust the multiple, a named category, more than one chain, and a momentum reading. Readiness follows age, size and growth. Neither changes the implied value above.' }),
+        el('h3', { text: 'Where the implied value comes from', style: 'margin-top:16px' }),
+        el('div', { class: 'equation' },
+          el('div', null, el('span', { text: 'Peer-priced base' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.base_usd : null) })),
+          el('div', null, el('span', { text: 'TVL factor adds' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.tvl_factor_usd : null) })),
+          el('div', null, el('span', { text: 'Growth adds' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.growth_usd : null) })),
+          el('div', null, el('span', { text: 'Maturity adds' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.maturity_usd : null) })),
+          el('div', null, el('span', { text: 'Chain breadth adds' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.chain_usd : null) })),
+          el('div', null, el('span', { text: 'Total' }), el('b', { class: 'num', text: fmtUsd(row.value_drivers ? row.value_drivers.total_usd : row.implied_value_usd) }))
+        )
       ),
       el('section', { class: 'detail-section' },
         el('h3', { text: 'Farm plan — ' + steps.length + ' steps' }),
@@ -367,10 +498,13 @@
     ));
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
+    renderCompare();
   }
 
   readHash();
   render();
+  var exportBtn = document.getElementById('export-csv');
+  if (exportBtn) exportBtn.addEventListener('click', exportCsv);
   window.addEventListener('hashchange', function () { readHash(); render(); });
   window.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && state.selected) closeDetail();

@@ -136,11 +136,53 @@ tbody tr[data-selected="true"] { background: rgba(56, 189, 248, 0.10); }
 .cost { color: var(--muted); font-size: 12px; font-family: var(--font-num); }
 .foot { margin-top: var(--step-6); padding-top: var(--step-4); border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; display: grid; gap: var(--step-2); }
 
+/* Radar-3 reader tools: the export bar under the board, the compare tray beside it, and the
+   confidence badges in the table. Same palette, same radii, same spacing steps as the rest. */
+.export-bar {
+  max-width: 1320px; margin: 0 auto; padding: 0 var(--step-6) var(--step-7);
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--step-3);
+}
+.export-btn { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.export-btn:hover { background: rgba(56, 189, 248, 0.12); }
+.compare-cell { width: 44px; text-align: center; }
+.compare-check { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.compare-check:disabled { cursor: not-allowed; opacity: 0.35; }
+.conf-badge {
+  display: inline-block; min-width: 34px; padding: 2px 7px; border-radius: 20px;
+  font-family: var(--font-num); font-size: 12px; text-align: center;
+  border: 1px solid var(--border); color: var(--muted);
+}
+.conf-high { color: var(--positive); border-color: rgba(52, 211, 153, 0.45); }
+.conf-medium { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+.conf-low { color: var(--negative); border-color: rgba(248, 113, 113, 0.45); }
+#compare { max-width: 1320px; margin: 0 auto; padding: 0 var(--step-6); }
+#compare:empty { display: none; }
+.compare-panel { margin-bottom: var(--step-5); padding: var(--step-5); display: grid; gap: var(--step-4); }
+.compare-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--step-3); }
+.compare-title h2 { margin-right: auto; }
+.compare-title p { flex-basis: 100%; }
+.compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--step-3); }
+.compare-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-panel); padding: var(--step-4); display: grid; gap: var(--step-3); align-content: start; }
+.compare-head { display: flex; align-items: start; justify-content: space-between; gap: var(--step-3); }
+.compare-head h3 { margin-top: var(--step-1); font-size: 17px; }
+.compare-head h3 a { color: var(--ink); text-decoration: none; }
+.compare-head h3 a:hover { color: var(--accent); text-decoration: underline; }
+.compare-facts { margin: 0; display: grid; gap: var(--step-2); font-size: 13px; }
+.compare-facts > div { display: flex; justify-content: space-between; align-items: baseline; gap: var(--step-3); }
+.compare-facts dt { color: var(--muted); }
+.compare-facts dd { margin: 0; text-align: right; }
+.compare-facts .sub { margin-left: 4px; }
+
 @media (max-width: 900px) {
   .shell { padding: var(--step-4); }
   .lede { grid-template-columns: 1fr; gap: var(--step-4); }
   .facts { border-left: 0; border-top: 1px solid var(--border); padding-left: 0; padding-top: var(--step-4); }
   .field input { min-width: 0; width: 100%; }
+  .export-bar { padding: 0 var(--step-4) var(--step-5); }
+  #compare { padding: 0 var(--step-4); }
+  .compare-grid { grid-template-columns: 1fr; }
+  .compare-title h2 { margin-right: 0; }
+  .compare-card { padding: var(--step-3); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }

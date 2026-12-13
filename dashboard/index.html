@@ -9,6 +9,11 @@
 <body>
 <a class="skip" href="#board">Skip to the board</a>
 <main id="board" tabindex="-1" aria-busy="true"></main>
+<section id="compare" aria-live="polite" aria-label="Compared protocols"></section>
+<div class="export-bar">
+  <button id="export-csv" class="button export-btn" type="button">Download board as CSV</button>
+  <span class="sub">Exports the rows the board is showing now, with confidence and readiness.</span>
+</div>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>

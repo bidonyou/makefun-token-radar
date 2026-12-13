@@ -23,6 +23,33 @@
 //
 // No protocol name is ever special-cased: the same function scores every row, and the peer table is
 // built from the snapshot itself at run time.
+//
+// Radar-3 adds a second layer that never touches the implied value above, so the dashboard's own
+// recompute still lands on the same whole dollar. Each row now also carries:
+//
+//   confidence            = a 0..100 score for how much of the model's evidence the snapshot
+//                           actually records: growth reported, age known, enough same-category
+//                           peers to trust the multiple, a named category, more than one chain,
+//                           and a category-momentum reading available. A row built on thin
+//                           evidence scores low even when its implied value is high.
+//   value_drivers         = the implied value as a waterfall in whole dollars: the peer-priced
+//                           base, then what the TVL factor, the growth factor, the maturity
+//                           factor and the chain factor each add or subtract, summing to the total.
+//   concentration_penalty = how much of the protocol's footprint sits on one chain, estimated
+//                           from its chain count (a single-chain protocol is fully concentrated).
+//                           It is a diagnostic haircut shown beside the row, not a factor in the
+//                           implied value: the snapshot carries no per-chain TVL to price it with.
+//   category_momentum     = the median seven-day TVL change of the token-bearing protocols in
+//                           the row's own category, so a reader sees whether the row's peers are
+//                           growing or shrinking around it.
+//   launch_readiness      = High / Medium / Low from the protocol's age, its TVL and its
+//                           seven-day growth: old, large and growing reads High; young, small or
+//                           shrinking reads Low. Readiness is about how seasoned the record is,
+//                           never a prediction that a token will be issued.
+//
+// The farm plan grows with the protocol too: one step per major chain it runs on, naming that
+// chain's bridge, deposit or position action, plus a risk note where the protocol runs on a
+// single chain and a bad day on that chain is a bad day for the whole position.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -64,6 +91,24 @@ export interface ModelConstants {
   unknown_age_days: number;
   chain_step: number;
   chain_max_extra: number;
+  /** Confidence points: growth reported, age known, strong peer set, named category, multi-chain, momentum known. */
+  confidence_growth_known: number;
+  confidence_age_known: number;
+  confidence_strong_peers: number;
+  confidence_named_category: number;
+  confidence_multi_chain: number;
+  confidence_momentum_known: number;
+  /** Concentration penalty for a protocol on exactly one chain, scaled down as chains are added. */
+  concentration_single_chain: number;
+  /** Launch-readiness cutoffs: age in days, TVL in dollars, seven-day growth in per cent. */
+  readiness_high_age_days: number;
+  readiness_high_tvl_usd: number;
+  readiness_high_growth_pct: number;
+  readiness_medium_age_days: number;
+  readiness_medium_tvl_usd: number;
+  readiness_medium_growth_pct: number;
+  /** How many extra chains past the first two get their own farm step. */
+  farm_extra_chain_steps: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -82,10 +127,24 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   chain_step: 0.03,
   chain_max_extra: 5,
+  confidence_growth_known: 25,
+  confidence_age_known: 20,
+  confidence_strong_peers: 25,
+  confidence_named_category: 10,
+  confidence_multi_chain: 10,
+  confidence_momentum_known: 10,
+  concentration_single_chain: 0.3,
+  readiness_high_age_days: 365,
+  readiness_high_tvl_usd: 100_000_000,
+  readiness_high_growth_pct: 0,
+  readiness_medium_age_days: 180,
+  readiness_medium_tvl_usd: 25_000_000,
+  readiness_medium_growth_pct: -10,
+  farm_extra_chain_steps: 2,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -99,6 +158,19 @@ export interface FarmStep {
   cost: string;
   time: string;
 }
+
+/** The implied value as a waterfall in whole dollars: each factor's own addition, summing to the total. */
+export interface ValueDrivers {
+  base_usd: number;
+  tvl_factor_usd: number;
+  growth_usd: number;
+  maturity_usd: number;
+  chain_usd: number;
+  total_usd: number;
+}
+
+/** How seasoned a protocol's record is: old, large and growing reads High. */
+export type LaunchReadiness = 'High' | 'Medium' | 'Low';
 
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
@@ -125,6 +197,11 @@ export interface BoardRow {
     chain_multiplier: number;
     age_days: number | null;
   };
+  confidence: number;
+  value_drivers: ValueDrivers;
+  concentration_penalty: number;
+  category_momentum_pct: number | null;
+  launch_readiness: LaunchReadiness;
   farm_steps: string[];
 }
 
@@ -146,6 +223,11 @@ export interface RadarRow {
   growth_multiplier: number;
   maturity_multiplier: number;
   chain_multiplier: number;
+  confidence: number;
+  value_drivers: ValueDrivers;
+  concentration_penalty: number;
+  category_momentum_pct: number | null;
+  launch_readiness: LaunchReadiness;
   farm_steps: string[];
 }
 
@@ -262,6 +344,137 @@ export function impliedValue(
   return { implied, peerMultiple, tvlFactor, growthPct, growthMult, maturityMult, chainMult, age };
 }
 
+/** How many token-bearing protocols each category contributes as pricing peers. */
+export function categoryPeerCounts(snapshot: Snapshot): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    const key = p.category ?? 'Other';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * The category-momentum table: for each category, the median seven-day TVL change of the
+ * token-bearing protocols in it (only protocols that report a change count), plus the global
+ * median across all of them. A category whose live tokens are growing is a rising tide for
+ * the pre-token protocols in it; one whose tokens are shrinking is a headwind.
+ */
+export function categoryMomentum(snapshot: Snapshot): { byCategory: Map<string, number>; global: number | null } {
+  const changesByCategory = new Map<string, number[]>();
+  const allChanges: number[] = [];
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.change_7d === null || !Number.isFinite(p.change_7d)) continue;
+    allChanges.push(p.change_7d);
+    const key = p.category ?? 'Other';
+    const list = changesByCategory.get(key) ?? [];
+    list.push(p.change_7d);
+    changesByCategory.set(key, list);
+  }
+  const global = allChanges.length > 0 ? round4(median(allChanges)) : null;
+  const byCategory = new Map<string, number>();
+  for (const [category, changes] of changesByCategory) {
+    if (changes.length >= 1) byCategory.set(category, round4(median(changes)));
+  }
+  return { byCategory, global };
+}
+
+/** The momentum reading one protocol gets: its category's median, or the global median. */
+export function momentumFor(p: SnapshotProtocol, table: { byCategory: Map<string, number>; global: number | null }): number | null {
+  return table.byCategory.get(p.category ?? 'Other') ?? table.global;
+}
+
+/**
+ * The concentration penalty: the share of the protocol's footprint that sits on its busiest
+ * chain, estimated as one over its chain count because the snapshot carries no per-chain TVL.
+ * A protocol on one chain scores the full single-chain penalty; each extra chain dilutes it.
+ * This is a diagnostic shown beside the row, never a factor in the implied value.
+ */
+export function concentrationPenalty(p: SnapshotProtocol, model: ModelConstants = MODEL): number {
+  const chains = Math.max(p.chains.length, 1);
+  return round4(model.concentration_single_chain / chains);
+}
+
+/**
+ * The confidence score, 0..100: how much of the model's evidence the snapshot actually
+ * records for this protocol. Growth reported, age known, a peer set big enough to trust the
+ * multiple, a named category, more than one chain, and a momentum reading available. The
+ * weights add to 100, so a row with every fact recorded scores 100 and one with none scores 0.
+ */
+export function confidenceFor(
+  p: SnapshotProtocol,
+  age: number | null,
+  peerCount: number,
+  momentum: number | null,
+  model: ModelConstants = MODEL,
+): number {
+  let score = 0;
+  if (p.change_7d !== null && Number.isFinite(p.change_7d)) score += model.confidence_growth_known;
+  if (age !== null) score += model.confidence_age_known;
+  if (peerCount >= model.peer_min_peers) score += model.confidence_strong_peers;
+  if (p.category !== null && p.category.trim().length > 0) score += model.confidence_named_category;
+  if (p.chains.length >= 2) score += model.confidence_multi_chain;
+  if (momentum !== null) score += model.confidence_momentum_known;
+  return Math.min(100, Math.max(0, score));
+}
+
+/**
+ * The implied value as a waterfall in whole dollars. The factors multiply, so each step's
+ * contribution is what that factor adds to (or subtracts from) the running total: the
+ * peer-priced base first, then the TVL factor, the growth factor, the maturity factor and
+ * the chain factor, each applied to the total the previous step produced. The five
+ * contributions sum to the implied value the model writes, before its final max(1, round).
+ */
+export function valueDriversFor(v: {
+  implied: number;
+  peerMultiple: number;
+  tvlFactor: number;
+  growthMult: number;
+  maturityMult: number;
+  chainMult: number;
+  tvl_usd: number;
+}): ValueDrivers {
+  const base = v.peerMultiple * v.tvl_usd;
+  const afterTvl = base * v.tvlFactor;
+  const afterGrowth = afterTvl * v.growthMult;
+  const afterMaturity = afterGrowth * v.maturityMult;
+  const afterChain = afterMaturity * v.chainMult;
+  return {
+    base_usd: Math.round(base),
+    tvl_factor_usd: Math.round(afterTvl - base),
+    growth_usd: Math.round(afterGrowth - afterTvl),
+    maturity_usd: Math.round(afterMaturity - afterGrowth),
+    chain_usd: Math.round(afterChain - afterMaturity),
+    total_usd: Math.max(1, Math.round(afterChain)),
+  };
+}
+
+/**
+ * Launch readiness from the protocol's own record: old, large and growing reads High;
+ * middling on age, size or growth reads Medium; young, small or shrinking reads Low.
+ * A protocol whose listing date is unknown is read at the model's unknown age, the same
+ * assumption the maturity factor makes, so the two never disagree about how old it is.
+ */
+export function launchReadiness(
+  p: SnapshotProtocol,
+  age: number | null,
+  growthPct: number,
+  model: ModelConstants = MODEL,
+): LaunchReadiness {
+  const ageForTier = age ?? model.unknown_age_days;
+  const high =
+    ageForTier >= model.readiness_high_age_days &&
+    p.tvl_usd >= model.readiness_high_tvl_usd &&
+    growthPct >= model.readiness_high_growth_pct;
+  if (high) return 'High';
+  const medium =
+    ageForTier >= model.readiness_medium_age_days &&
+    p.tvl_usd >= model.readiness_medium_tvl_usd &&
+    growthPct >= model.readiness_medium_growth_pct;
+  return medium ? 'Medium' : 'Low';
+}
+
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
@@ -305,32 +518,46 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    model: {
-      peer_multiple: round4(s.peerMultiple),
-      tvl_factor: round4(s.tvlFactor),
-      growth_pct: round4(s.growthPct),
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
-      chain_multiplier: round4(s.chainMult),
+  // The radar-3 layer: peer counts and category momentum come from the snapshot itself, and
+  // every row's confidence, drivers, concentration, momentum and readiness are derived from
+  // them and from the row's own factors. None of it changes the implied value above.
+  const peerCounts = categoryPeerCounts(snapshot);
+  const momentumTable = categoryMomentum(snapshot);
+  return scored.map((s, i) => {
+    const momentum = momentumFor(s.p, momentumTable);
+    const peerCount = peerCounts.get(s.p.category ?? 'Other') ?? 0;
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      gecko_id: s.p.gecko_id,
+      symbol: s.p.symbol,
+      token_status: 'pre-token' as const,
       age_days: s.age,
-    },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
-  }));
+      implied_value_usd: s.implied,
+      model: {
+        peer_multiple: round4(s.peerMultiple),
+        tvl_factor: round4(s.tvlFactor),
+        growth_pct: round4(s.growthPct),
+        growth_multiplier: round4(s.growthMult),
+        maturity_multiplier: round4(s.maturityMult),
+        chain_multiplier: round4(s.chainMult),
+        age_days: s.age,
+      },
+      confidence: confidenceFor(s.p, s.age, peerCount, momentum, model),
+      value_drivers: valueDriversFor({ implied: s.implied, peerMultiple: s.peerMultiple, tvlFactor: s.tvlFactor, growthMult: s.growthMult, maturityMult: s.maturityMult, chainMult: s.chainMult, tvl_usd: s.p.tvl_usd }),
+      concentration_penalty: concentrationPenalty(s.p, model),
+      category_momentum_pct: momentum,
+      launch_readiness: launchReadiness(s.p, s.age, s.growthPct, model),
+      farm_steps: farmSteps(s.p, s.age).map(stepText),
+    };
+  });
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -420,6 +647,49 @@ function weeklyFor(p: SnapshotProtocol): string {
 }
 
 /**
+ * One farm step for a single extra chain, naming that chain and the action that puts the
+ * wallet on it. The first extra chain gets a bridge step (the wallet has to arrive there),
+ * the next gets a deposit step (put capital to work on it), and any further chain gets a
+ * position step (hold something there so the wallet is not a one-trip visitor).
+ */
+function chainStepFor(p: SnapshotProtocol, chain: string, capital: number, which: number): FarmStep {
+  const half = Math.max(10, Math.round(capital / 2));
+  if (which === 0) {
+    return {
+      text: `Bridge $${half} of USDC to ${chain} through ${p.name}'s own bridge route, then leave the bridged funds on ${chain} for at least a week instead of bridging straight back.`,
+      cost: `$${half} of capital and under $2 of bridge fees`,
+      time: '15 minutes',
+    };
+  }
+  if (which === 1) {
+    return {
+      text: `Deposit $${half} of USDC into ${p.name} on ${chain}, the protocol's fourth chain, and keep that deposit in the same wallet as the main-chain position.`,
+      cost: `$${half} of capital and under $1 of gas on ${chain}`,
+      time: '10 minutes',
+    };
+  }
+  return {
+    text: `Open a second small position of $${half} in ${p.name} on ${chain}, so the wallet holds an active position on that chain too, and check it once a week with the others.`,
+    cost: `$${half} of capital and under $1 of gas on ${chain}`,
+    time: '10 minutes a week',
+  };
+}
+
+/**
+ * The concentration risk note: a protocol that runs on a single chain has no fallback when
+ * that chain congests, halts or reprices gas, so the plan says so plainly and sizes the
+ * position down. A multi-chain protocol never needs this step.
+ */
+function riskStepFor(p: SnapshotProtocol, capital: number): FarmStep {
+  const chain = chainOf(p);
+  return {
+    text: `Single-chain risk: ${p.name} runs only on ${chain}, so a halt, an outage or a gas spike on ${chain} hits the whole position at once. Keep this farm at or below $${capital} and never put funds here that you need back this week.`,
+    cost: 'no extra cost, it sizes the position down',
+    time: '5 minutes to size the position',
+  };
+}
+
+/**
  * A protocol's farm plan: six steps, seven when it runs on more than one chain. Every step is
  * derived from the protocol's own record (category, chains, TVL, age), never from a hand-written
  * list of names, and every step states what it costs and how long it takes.
@@ -469,6 +739,18 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '10 minutes',
     });
   }
+  // One step per further major chain, naming that chain, up to the model's cap: a protocol
+  // on four chains gets a bridge step for its third chain and a deposit step for its fourth,
+  // so the plan follows the protocol's real footprint instead of stopping at two chains.
+  const extraChains = p.chains.slice(2, 2 + MODEL.farm_extra_chain_steps);
+  extraChains.forEach((chain, i) => {
+    steps.splice(3 + i, 0, chainStepFor(p, chain, capital, i));
+  });
+  // A single-chain protocol carries a concentration risk the plan must name: one chain's bad
+  // day is the whole position's bad day, so the step sizes the farm down and says why.
+  if (p.chains.length <= 1) {
+    steps.push(riskStepFor(p, capital));
+  }
   return steps;
 }
 
@@ -508,6 +790,11 @@ export function radarRow(row: BoardRow): RadarRow {
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
+    confidence: row.confidence,
+    value_drivers: row.value_drivers,
+    concentration_penalty: row.concentration_penalty,
+    category_momentum_pct: row.category_momentum_pct,
+    launch_readiness: row.launch_readiness,
     farm_steps: row.farm_steps,
   };
 }
@@ -593,6 +880,11 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (!Number.isFinite(r.confidence) || r.confidence < 0 || r.confidence > 100) return `${r.slug} has confidence ${r.confidence}`;
+    const drivers = r.value_drivers;
+    const driverSum = drivers.base_usd + drivers.tvl_factor_usd + drivers.growth_usd + drivers.maturity_usd + drivers.chain_usd;
+    if (Math.abs(driverSum - drivers.total_usd) > 5) return `${r.slug} has value drivers summing to ${driverSum}, not ${drivers.total_usd}`;
+    if (drivers.total_usd !== r.implied_value_usd) return `${r.slug} has value drivers totalling ${drivers.total_usd}, not its implied value ${r.implied_value_usd}`;
   }
   return null;
 }
